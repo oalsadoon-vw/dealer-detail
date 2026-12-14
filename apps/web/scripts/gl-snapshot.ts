@@ -17,15 +17,41 @@
  *   npm run gl:snapshot -- SCVW 2026-09-01 2026-09-30   # backfill a range
  *   GL_BROWSER=http://127.0.0.1:9225 npm run gl:snapshot -- ALL 2026-10-01
  */
+import fs from "node:fs";
 import { prisma } from "../lib/db";
 
 const BROWSER = process.env.GL_BROWSER ?? "http://127.0.0.1:9225";
 const TZ = "America/Los_Angeles";
+// Dec 10 2026 (paused-jobs test run). All OFF unless the env var is set, so a plain run behaves as before.
+//   TEKION_EVAL_MIN_INTERVAL_MS  space every Tekion fetch made in the page at least this many ms apart (one in flight)
+//   TEKION_EVAL_GUARD_FILE       stop on a 429 or 3 failed Tekion calls in a row; the reason is written to this file
+//   TEKION_EVAL_COUNT_FILE       append the number of Tekion calls made, one line per page eval
+//   GL_DRY_WRITE=1               pull and build the rows but do NOT write GlAccountDaily
+const GAP_MS = Math.max(0, Number(process.env.TEKION_EVAL_MIN_INTERVAL_MS) || 0);
+const GUARD_FILE = process.env.TEKION_EVAL_GUARD_FILE ?? "";
+const COUNT_FILE = process.env.TEKION_EVAL_COUNT_FILE ?? "";
+const DRY_WRITE = process.env.GL_DRY_WRITE === "1";
+let tekionCalls = 0;
+let stopped = "";
 
 type Cell = { value: number; derived?: boolean; glAccountDetails?: Array<{ glAccountId: string; value: number }> };
 type Coa = Record<string, { n: string; name: string; t: string; d: string | null }>;
 
-async function evalJs(js: string, timeoutMs = 240_000): Promise<any> {
+async function evalJs(js: string, timeoutMs = GAP_MS > 0 ? 900_000 : 240_000): Promise<any> {
+  if (!GAP_MS && !GUARD_FILE && !COUNT_FILE) return evalRaw(js, timeoutMs);
+  if (stopped) throw new Error(`stopped: ${stopped}`);
+  try { return await evalRaw(js, timeoutMs); }
+  finally {
+    // read + reset the in-page call counter (a local page read, not a Tekion call)
+    const st = await evalRaw(`(()=>{var n=window.__glCalls||0; window.__glCalls=0; return JSON.stringify({n:n, stop:window.__glStop||""});})()`, 30_000).catch(() => null);
+    if (st) {
+      tekionCalls += st.n;
+      if (COUNT_FILE && st.n) fs.appendFileSync(COUNT_FILE, `${st.n}\n`);
+      if (st.stop && GUARD_FILE && !stopped) { stopped = st.stop; fs.writeFileSync(GUARD_FILE, `${new Date().toISOString()} gl-snapshot: ${st.stop}\n`); }
+    }
+  }
+}
+async function evalRaw(js: string, timeoutMs: number): Promise<any> {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
   try {
@@ -60,23 +86,37 @@ const HEADER_JS = `
   var TC = JSON.parse(decodeURIComponent(document.cookie.split('tcookie=')[1].split(';')[0]));
   var H0 = {'tekion-api-token': localStorage.t_token, roleid: TC.roleId || '', tenantname: TC.tenantname || 'americanmotorscorporation',
             dealerid: DEALER, clientId: 'web', 'tek-siteId': '-1_' + DEALER, correlationId: String(Date.now()), 'Content-Type': 'application/json'};
+  var __GAP = ${GAP_MS}, __GUARD = ${GUARD_FILE ? 1 : 0};
+  async function PF(u, o) {
+    if (__GUARD && window.__glStop) throw new Error('stopped: ' + window.__glStop);
+    if (__GAP > 0) { var w = (window.__glLast || 0) + __GAP - Date.now(); if (w > 0) await new Promise(function (r) { setTimeout(r, w); }); }
+    window.__glLast = Date.now(); window.__glCalls = (window.__glCalls || 0) + 1;
+    var r;
+    try { r = await fetch(u, o); } catch (e) { if (__GUARD) { window.__glErr = (window.__glErr || 0) + 1; if (window.__glErr >= 3) window.__glStop = '3 Tekion errors in a row'; } throw e; }
+    if (__GUARD) {
+      if (r.status === 429) { window.__glStop = 'HTTP 429 on ' + u; throw new Error(window.__glStop); }
+      if (r.status !== 200) { window.__glErr = (window.__glErr || 0) + 1; if (window.__glErr >= 3) window.__glStop = '3 Tekion errors in a row'; throw new Error('HTTP ' + r.status + ' on ' + u); }
+      window.__glErr = 0;
+    }
+    return r;
+  }
 `;
 
 type Meta = { fsId: string; oem: string; coa: Coa; grp: Record<string, string>; groups: Record<string, { name: string; page: number | null }> };
 
 async function fetchStoreMeta(dealer: string): Promise<Meta> {
   const js = `(async()=>{ try { var DEALER=${JSON.stringify(dealer)}; ${HEADER_JS}
-    var f = await fetch('/api/financial-statements/u/fsEntry/filter',{method:'POST',headers:H0,credentials:'include',body:JSON.stringify(['-1_'+DEALER])});
+    var f = await PF('/api/financial-statements/u/fsEntry/filter',{method:'POST',headers:H0,credentials:'include',body:JSON.stringify(['-1_'+DEALER])});
     var fj = await f.json(); var year = new Date().getFullYear();
     var cur = (fj.data.fsMappingInfoList||[]).filter(function(x){return x.year===year && x.fsType==='OEM';})[0];
     if(!cur) return 'ERR no OEM FS mapping for '+DEALER+' '+year;
     var all=[], start=0;
-    while(true){ var r=await fetch('/api/accounting/u/glAccount/search',{method:'POST',headers:H0,credentials:'include',body:JSON.stringify({pageInfo:{start:start,rows:200}})});
+    while(true){ var r=await PF('/api/accounting/u/glAccount/search',{method:'POST',headers:H0,credentials:'include',body:JSON.stringify({pageInfo:{start:start,rows:200}})});
       var j=await r.json(); var hits=j.data.hits||[]; all=all.concat(hits); start+=200; if(hits.length<200) break; }
     var coa={}; all.forEach(function(a){ coa[a.id]={n:a.accountNumber,name:a.accountName,t:a.accountTypeId,d:a.departmentType||null}; });
-    var m=await fetch('/api/financial-statements/u/oemMapping/glAccountMapping/'+cur.id+'?mockMapping=false',{headers:H0,credentials:'include'}); var mj=await m.json();
+    var m=await PF('/api/financial-statements/u/oemMapping/glAccountMapping/'+cur.id+'?mockMapping=false',{headers:H0,credentials:'include'}); var mj=await m.json();
     var grp={}; (mj.data||[]).forEach(function(x){ grp[x.glAccountId]=x.fsCellGroupCode; });
-    var g=await fetch('/api/financial-statements/u/oemMapping/fsCellGroups/'+cur.oemId+'/'+year+'/1',{headers:H0,credentials:'include'}); var gj=await g.json();
+    var g=await PF('/api/financial-statements/u/oemMapping/fsCellGroups/'+cur.oemId+'/'+year+'/1',{headers:H0,credentials:'include'}); var gj=await g.json();
     var groups={}; (gj.data||[]).forEach(function(x){ groups[x.groupCode]={name:x.groupDisplayName||x.lineDescription||x.groupCode, page:(parseInt(String(x.pageNumber),10)||null)}; });
     return JSON.stringify({fsId:cur.id, oem:cur.oemId, coa:coa, grp:grp, groups:groups});
   } catch(e){ return 'ERR '+String(e); } })()`;
@@ -112,7 +152,7 @@ function fillDepartments(metas: Record<string, Meta>) {
 async function fetchCells(dealer: string, fsId: string, ymd: string): Promise<Record<string, Cell>> {
   const till = eodPacific(ymd);
   const js = `(async()=>{ try { var DEALER=${JSON.stringify(dealer)}; ${HEADER_JS}
-    var r=await fetch('/api/financial-statements/u/oemMapping/fsCellCodeDetails/${fsId}/till/${till}?addM13BalInDecBalances=false&hideUnusedPages=true&includeM13=true',{headers:H0,credentials:'include'});
+    var r=await PF('/api/financial-statements/u/oemMapping/fsCellCodeDetails/${fsId}/till/${till}?addM13BalInDecBalances=false&hideUnusedPages=true&includeM13=true',{headers:H0,credentials:'include'});
     var j=await r.json(); if(!j.data||!j.data.codeVsDetailsMap) return 'ERR cells: '+JSON.stringify(j).slice(0,300);
     var m=j.data.codeVsDetailsMap, out={};
     Object.keys(m).forEach(function(k){ if(/_(BALANCE|COUNT)_(MTD|YTD)$/.test(k) && !m[k].derived) out[k]={value:m[k].value, glAccountDetails:m[k].glAccountDetails||[]}; });
@@ -184,14 +224,14 @@ async function snapshotStore(abbrev: string, dates: string[], meta: Meta) {
         };
       });
 
-    await withDb(() => prisma.$transaction(async (tx) => {
+    if (!DRY_WRITE) await withDb(() => prisma.$transaction(async (tx) => {
       await tx.glAccountDaily.deleteMany({ where: { storeId: store.id, asOfDate: new Date(ymd) } });
       for (let i = 0; i < rows.length; i += 500) await tx.glAccountDaily.createMany({ data: rows.slice(i, i + 500) });
     }, { maxWait: 60_000, timeout: 180_000 }));
     const svc = rows.filter((r) => r.department === "SERVICE");
     const sales = -svc.filter((r) => r.accountType === "SALE").reduce((s, r) => s + r.mtd, 0);
     const cost = svc.filter((r) => r.accountType === "COST_OF_SALE").reduce((s, r) => s + r.mtd, 0);
-    console.log(`[gl] ${abbrev} ${ymd}: ${rows.length} accts · service MTD sales ${sales.toFixed(0)} gross ${(sales - cost).toFixed(0)} (prev ${prevDate ?? "—"})`);
+    console.log(`[gl] ${abbrev} ${ymd}: ${rows.length} accts · service MTD sales ${sales.toFixed(0)} gross ${(sales - cost).toFixed(0)} (prev ${prevDate ?? "—"})${DRY_WRITE ? " [DRY: not written]" : ""}`);
   }
 }
 
@@ -211,6 +251,8 @@ async function main() {
   const alive = await evalJs(`(()=>JSON.stringify({u:location.href, tok:!!localStorage.t_token}))()`).catch((e) => { throw new Error(`persistent browser ${BROWSER} unreachable: ${e}`); });
   if (!alive.tok || !/tekioncloud\.com/.test(alive.u) || /login/i.test(alive.u)) throw new Error(`browser ${BROWSER} not logged into Tekion (${alive.u})`);
 
+  if (GAP_MS || GUARD_FILE || COUNT_FILE) await evalRaw(`(()=>{window.__glCalls=0; window.__glErr=0; window.__glStop=""; return JSON.stringify({ok:1});})()`, 30_000);
+
   // Always load COA for ALL API stores (even when snapshotting one) so the
   // per-OEM department map can borrow tags from sibling stores.
   const allStores = await prisma.store.findMany({ where: { apiSyncEnabled: true, tekionDealerId: { not: null } }, select: { abbreviation: true, tekionDealerId: true } });
@@ -229,6 +271,8 @@ async function main() {
     } catch (e) { failed.push(s); console.error(`[gl] ${s} FAILED: ${e}`); }
   }
   if (failed.length) { console.error(`[gl] failed: ${failed.join(", ")}`); process.exitCode = 1; }
+  if (GAP_MS || GUARD_FILE || COUNT_FILE) console.log(`[gl] tekion calls=${tekionCalls}${stopped ? ` STOPPED: ${stopped}` : ""}`);
+  if (stopped) process.exitCode = 3;
 }
 
 main().finally(() => prisma.$disconnect());

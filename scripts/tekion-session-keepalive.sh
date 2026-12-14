@@ -6,7 +6,7 @@
 export PATH="/home/itadmin/.local/bin:/home/itadmin/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
 B="${TEKION_BROWSER:-http://127.0.0.1:9225}"
 S=/home/itadmin/dealer-detail/scripts
-STATE=/tmp/tekion-keepalive.state
+STATE=/tmp/tekion-keepalive-${B##*:}.state  # per-port state (9225, 9227/jeff, ...)
 r=$(bash "$S/tekion-browser-probe.sh" "$B" 2>/dev/null || true)
 prev=$(cat "$STATE" 2>/dev/null || echo "")
 if [ "$r" = "OK" ]; then

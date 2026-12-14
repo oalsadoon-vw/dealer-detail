@@ -39,6 +39,21 @@ fi
 set +e
 timeout -k 30 1800 npm run -s gl:snapshot -- ALL
 rc=$?
+# Dec 14 2026: if it failed because the lane got signed out mid-run (Dec 13 and 14: the
+# 60-min idle timer ran out at 05:31, all 7 stores failed), sign back in and run it once
+# more. Each snapshot REPLACES that day's rows, so a second run is safe.
+if [ "$rc" != "0" ]; then
+  auth=$(bash /home/itadmin/dealer-detail/scripts/tekion-browser-probe.sh "$GL_BROWSER" 2>/dev/null || true)
+  if [ "$auth" != "OK" ]; then
+    echo "===== $(date -Is) GL snapshot failed (rc=$rc) and the lane is signed out (probe: ${auth:-no response}); signing in and running once more ====="
+    bash /home/itadmin/dealer-detail/scripts/ensure-tekion-browser-auth.sh "$GL_BROWSER" || true
+    auth=$(bash /home/itadmin/dealer-detail/scripts/tekion-browser-probe.sh "$GL_BROWSER" 2>/dev/null || true)
+    if [ "$auth" = "OK" ]; then
+      timeout -k 30 1800 npm run -s gl:snapshot -- ALL
+      rc=$?
+    fi
+  fi
+fi
 set -e
 echo "===== $(date -Is) GL snapshot DONE (rc=$rc) ====="
 exit $rc

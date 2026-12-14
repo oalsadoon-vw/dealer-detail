@@ -33,6 +33,11 @@ export class BrowserBridge {
   readonly baseUrl: string;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  private static paceChain: Promise<void> = Promise.resolve();
+  private static lastEvalAt = 0;
+  // Omar lane (:9229) mid-job re-sign-in (Dec 14 2026). One sign-in at a time, a few per process.
+  private static reauthInFlight: Promise<boolean> | null = null;
+  private static reauthCount = 0;
 
   constructor(opts: BrowserBridgeOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? process.env.TEKION_BROWSER ?? "http://127.0.0.1:9225").replace(/\/$/, "");
@@ -46,6 +51,90 @@ export class BrowserBridge {
    * transport / page errors.
    */
   async eval<T = unknown>(js: string): Promise<T> {
+    // Optional pacing (Dec 6 2026, nightly release terms: under 25 Tekion calls a
+    // minute). Off unless TEKION_EVAL_MIN_INTERVAL_MS is set; when set, evals are
+    // serialized and spaced at least that many ms apart (start to start).
+    const gapMs = Number(process.env.TEKION_EVAL_MIN_INTERVAL_MS);
+    if (Number.isFinite(gapMs) && gapMs > 0) {
+      const turn = BrowserBridge.paceChain.then(async () => {
+        const wait = BrowserBridge.lastEvalAt + gapMs - Date.now();
+        if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+        BrowserBridge.lastEvalAt = Date.now();
+      });
+      BrowserBridge.paceChain = turn.catch(() => undefined);
+      await turn;
+    }
+    // Omar lane only: if Tekion has signed the page out (60-min idle timer, or anything
+    // else), sign back in and carry on with THIS call, so a job resumes where it was
+    // instead of failing every store after the drop. Local page checks only; the one
+    // extra Tekion call is the probe inside omar-lane-reauth.sh.
+    if (this.omarLane() && (await this.signedOut())) await this.reauth("before a call");
+    try {
+      return await this.rawEval<T>(js);
+    } catch (err) {
+      if (!(this.omarLane() && err instanceof BrowserEvalError && (await this.signedOut()))) throw err;
+      if (!(await this.reauth("during a call"))) throw err;
+      return await this.rawEval<T>(js);
+    }
+  }
+
+  private omarLane(): boolean {
+    return /:9229$/.test(this.baseUrl) && process.env.OMAR_LANE_AUTO_REAUTH !== "0";
+  }
+
+  /** True only when the page answers AND says it is signed out. Unreachable browser = false. */
+  private async signedOut(): Promise<boolean> {
+    try {
+      const r = await this.rawEval<string>(
+        `JSON.stringify((location.hostname==='app.tekioncloud.com' && !!localStorage.getItem('t_token') && location.pathname.indexOf('/login')!==0) ? 'IN' : 'OUT')`,
+      );
+      return r === "OUT";
+    } catch {
+      return false;
+    }
+  }
+
+  /** Run scripts/omar-lane-reauth.sh (Omar's saved login + code reader). Never Joe's login. */
+  private async reauth(when: string): Promise<boolean> {
+    if (BrowserBridge.reauthInFlight) return BrowserBridge.reauthInFlight;
+    const max = Number(process.env.OMAR_LANE_REAUTH_MAX_PER_RUN ?? 3);
+    if (BrowserBridge.reauthCount >= max) {
+      console.error(`[omar-lane] signed out ${when}; already re-signed in ${BrowserBridge.reauthCount}x this run, not trying again`);
+      return false;
+    }
+    BrowserBridge.reauthCount++;
+    const script = process.env.OMAR_REAUTH_SCRIPT ?? "/home/itadmin/dealer-detail/scripts/omar-lane-reauth.sh";
+    console.error(`[omar-lane] ${new Date().toISOString()} signed out ${when}; re-signing in (${BrowserBridge.reauthCount}/${max}) and resuming`);
+    BrowserBridge.reauthInFlight = (async () => {
+      try {
+        const { execFile } = await import("node:child_process");
+        const run = () =>
+          new Promise<number>((resolve) => {
+            execFile("/usr/bin/bash", [script], { timeout: 660_000 }, (e) =>
+              resolve(e ? (typeof (e as { code?: unknown }).code === "number" ? ((e as { code: number }).code) : 1) : 0),
+            );
+          });
+        let rc = await run();
+        // rc 2 = not attempted (another sign-in running, or inside the 3-min gap): wait once, retry.
+        if (rc === 2) {
+          await new Promise((r) => setTimeout(r, 200_000));
+          rc = await run();
+        }
+        const ok = rc === 0;
+        console.error(`[omar-lane] ${new Date().toISOString()} re-sign-in ${ok ? "OK, resuming" : `FAILED (rc=${rc})`}`);
+        return ok;
+      } catch (e) {
+        console.error(`[omar-lane] re-sign-in error: ${(e as Error).message}`);
+        return false;
+      } finally {
+        BrowserBridge.reauthInFlight = null;
+      }
+    })();
+    return BrowserBridge.reauthInFlight;
+  }
+
+  /** One /eval round trip, no pacing, no re-sign-in. */
+  private async rawEval<T = unknown>(js: string): Promise<T> {
     const ctl = new AbortController();
     const t = setTimeout(() => ctl.abort(), this.timeoutMs);
     try {

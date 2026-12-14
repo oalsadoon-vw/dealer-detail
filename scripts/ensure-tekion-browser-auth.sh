@@ -38,22 +38,48 @@ _eval_err() {
   curl -s -m 15 -X POST "$BROWSER_URL/eval" -H 'Content-Type: application/json' -d '{"js":"1"}' 2>/dev/null
 }
 _restart_browser_if_dead() {
-  [ "$PORT" = "9225" ] || return 0
+  # 2026-12-11: also covers :9229 (Omar's lane, persistent-browser-omar).
+  local dir home
+  case "$PORT" in
+    9225) dir=persistent-browser-2;    home=/home/itadmin ;;
+    9229) dir=persistent-browser-omar; home=/home/itadmin/.hermes/profiles/jay/home ;;
+    *) return 0 ;;
+  esac
   local r; r=$(_eval_err)
   if [ -z "$r" ] || printf '%s' "$r" | grep -qiE 'has been closed|Target closed|browser.*closed|ECONNREFUSED'; then
-    echo "===== $(date -Is) :9225 browser DEAD (eval: ${r:-no response}) — restarting persistent-browser-2 ====="
-    local pid; pid=$(ss -ltnp 2>/dev/null | grep ':9225 ' | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1)
+    echo "===== $(date -Is) :$PORT browser DEAD (eval: ${r:-no response}) — restarting $dir ====="
+    local pid; pid=$(ss -ltnp 2>/dev/null | grep ":$PORT " | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1)
     [ -n "$pid" ] && kill "$pid" 2>/dev/null; sleep 2
-    pkill -f 'persistent-browser-2/browser-data' 2>/dev/null; sleep 2
+    pkill -f "$dir/browser-data" 2>/dev/null; sleep 2
     mkdir -p /home/itadmin/dealer-detail/logs
-    cd /home/itadmin/persistent-browser-2 && rm -f browser-data/Singleton* \
-      && HOME=/home/itadmin nohup xvfb-run -a node server.js >> /home/itadmin/dealer-detail/logs/persistent-browser-2.log 2>&1 &
+    cd /home/itadmin/$dir && rm -f browser-data/Singleton* \
+      && HOME=$home nohup xvfb-run -a node server.js >> /home/itadmin/dealer-detail/logs/$dir.log 2>&1 &
     local i; for i in $(seq 1 30); do sleep 3; r=$(_eval_err); printf '%s' "$r" | grep -q '"result"' && break; done
-    echo "===== $(date -Is) :9225 restarted (eval: ${r:-no response}) ====="
+    echo "===== $(date -Is) :$PORT restarted (eval: ${r:-no response}) ====="
   fi
 }
 
 _restart_browser_if_dead
+
+# 2026-12-11 HARD RULE: :9229 is Omar's login. The restore/login.py path below
+# signs in as JOE, so it must never run against :9229. That port re-auths only
+# through scripts/omar-lane-reauth.sh (Omar's saved login + his code reader).
+if [ "$PORT" = "9229" ]; then
+  if _probe; then
+    echo "===== $(date -Is) browser auth OK ($BROWSER_URL, live ro-search 200) ====="
+  else
+    OMAR_REAUTH="$(dirname "$PROBE")/omar-lane-reauth.sh"
+    echo "===== $(date -Is) browser $BROWSER_URL logged out [$_PROBE_LAST] — Omar-lane re-auth ====="
+    if [ -x "$OMAR_REAUTH" ]; then
+      timeout 600 /usr/bin/bash "$OMAR_REAUTH" 2>&1 | tail -4 || true
+    else
+      echo "===== $(date -Is) no omar-lane-reauth.sh yet — cannot re-auth :9229 automatically ====="
+    fi
+    if _probe; then echo "===== $(date -Is) browser auth RESTORED ($BROWSER_URL) ====="
+    else echo "===== $(date -Is) browser auth STILL DOWN ($BROWSER_URL) ====="; fi
+  fi
+  return 0 2>/dev/null || exit 0
+fi
 
 if _probe; then
   echo "===== $(date -Is) browser auth OK ($BROWSER_URL, live ro-search 200) ====="
